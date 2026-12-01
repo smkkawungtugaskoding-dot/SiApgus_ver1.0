@@ -149,6 +149,17 @@
     </div>
   </div>
 
+  <!-- TOAST NOTIFIKASI OTOMATIS -->
+  <div id="gas-toast" class="hidden-panel fixed top-5 right-5 z-50 max-w-sm w-[calc(100vw-2.5rem)] no-print">
+    <div id="gas-toast-box" class="bg-white rounded-2xl border shadow-lg p-4 flex items-start justify-between gap-3">
+      <div class="min-w-0">
+        <div id="gas-toast-title" class="text-xs font-bold"></div>
+        <div id="gas-toast-msg" class="text-xs text-slate-600 mt-0.5 break-words"></div>
+      </div>
+      <button type="button" onclick="hideNotice()" class="text-slate-400 hover:text-slate-700 font-bold px-1.5 py-0.5 rounded-lg hover:bg-slate-100">×</button>
+    </div>
+  </div>
+
   <!-- MODAL KONFIRMASI -->
   <div id="confirm-modal" class="hidden-panel fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4 no-print">
     <div class="bg-white rounded-2xl border border-slate-200 max-w-md w-full p-6 space-y-4 shadow-lg">
@@ -196,15 +207,39 @@
         .replace(/'/g, '&#39;');
     }
 
+    var noticeTimer = null;
+
+    function hideNotice() {
+      if (noticeTimer) {
+        clearTimeout(noticeTimer);
+        noticeTimer = null;
+      }
+      state.notice = null;
+      var toast = document.getElementById('gas-toast');
+      if (toast) toast.classList.add('hidden-panel');
+    }
+
     function showNotice(type, text) {
+      if (!text) return;
+      if (noticeTimer) {
+        clearTimeout(noticeTimer);
+      }
       state.notice = { type: type, text: text };
-      renderContent();
-      setTimeout(function () {
-        if (state.notice && state.notice.text === text) {
-          state.notice = null;
-          renderContent();
-        }
-      }, 4000);
+      var toast = document.getElementById('gas-toast');
+      var box = document.getElementById('gas-toast-box');
+      var titleEl = document.getElementById('gas-toast-title');
+      var msgEl = document.getElementById('gas-toast-msg');
+      if (toast && box && titleEl && msgEl) {
+        var ok = type === 'success';
+        box.className = 'bg-white rounded-2xl border shadow-lg p-4 flex items-start justify-between gap-3 ' + (ok ? 'border-emerald-200' : 'border-rose-200');
+        titleEl.className = 'text-xs font-bold ' + (ok ? 'text-emerald-800' : 'text-rose-800');
+        titleEl.textContent = ok ? 'Berhasil' : 'Peringatan';
+        msgEl.textContent = text;
+        toast.classList.remove('hidden-panel');
+      }
+      noticeTimer = setTimeout(function () {
+        hideNotice();
+      }, 3000);
     }
 
     function openConfirm(title, message, onYes) {
@@ -461,20 +496,16 @@
         document.getElementById('sb-school').textContent = nextDb.schoolProfile.namaSekolah || 'Sekolah';
         document.getElementById('hdr-title').textContent = nextDb.schoolProfile.namaSekolah || 'SiApgus';
       }
-      if (msg) {
-        state.notice = { type: 'success', text: msg };
-      }
       renderNav();
       renderContent();
+      if (msg) {
+        showNotice('success', msg);
+      }
     }
 
     function renderContent() {
       var el = document.getElementById('main-content');
-      var noticeHtml = state.notice
-        ? '<div class="px-4 py-3 rounded-xl border text-sm flex justify-between items-center ' +
-          (state.notice.type === 'success' ? 'bg-emerald-50 border-emerald-200 text-emerald-800' : 'bg-rose-50 border-rose-200 text-rose-800') +
-          '"><span>' + esc(state.notice.text) + '</span><button type="button" onclick="state.notice=null;renderContent()" class="font-bold px-2">×</button></div>'
-        : '';
+      var noticeHtml = '';
 
       if (state.activeTab === 'dashboard') {
         el.innerHTML = noticeHtml + renderDashboardHtml();

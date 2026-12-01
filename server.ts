@@ -2,6 +2,7 @@ import crypto from 'crypto';
 import dotenv from 'dotenv';
 import express, { NextFunction, Request, Response } from 'express';
 import fs from 'fs';
+import http from 'http';
 import path from 'path';
 import { createServer as createViteServer } from 'vite';
 import type {
@@ -57,9 +58,15 @@ interface ActiveSession {
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const DB_FILE = path.resolve(DATA_DIR, 'siapgus_db.json');
+const DB_BAK_FILE = path.resolve(DATA_DIR, 'siapgus_db.json.bak');
+const DB_TMP_FILE = path.resolve(DATA_DIR, 'siapgus_db.json.tmp');
 const DEFAULT_LOGO = '/src/assets/images/default_school_logo_1796054810002.jpg';
 
 const sessions = new Map<string, ActiveSession>();
+const dbExistedAtBoot = fs.existsSync(DB_FILE);
+let backgroundSyncTimer: ReturnType<typeof setTimeout> | null = null;
+let activeSheetSyncPromise: Promise<boolean> | null = null;
+let startupConnectPromise: Promise<void> | null = null;
 
 function makeId(prefix: string): string {
   return `${prefix}_${crypto.randomUUID().slice(0, 8)}`;
@@ -72,10 +79,34 @@ function hashPassword(password: string, salt?: string): { salt: string; hash: st
 }
 
 function verifyPassword(password: string, salt: string, storedHash: string): boolean {
-  const derived = crypto.scryptSync(password, salt, 64);
-  const storedBuf = Buffer.from(storedHash, 'hex');
-  if (derived.length !== storedBuf.length) return false;
-  return crypto.timingSafeEqual(derived, storedBuf);
+  const trimmedHash = typeof storedHash === 'string' ? storedHash.trim() : '';
+  const trimmedSalt = typeof salt === 'string' ? salt.trim() : '';
+  if (!trimmedHash) return false;
+
+  // 1. SHA-256 hex (64 chars) — salted (`salt:password`) or unsalted (`password`) from Code.gs / Google Sheets
+  if (trimmedHash.length === 64 && /^[0-9a-f]+$/i.test(trimmedHash)) {
+    const input = trimmedSalt ? `${trimmedSalt}:${password}` : password;
+    const shaHex = crypto.createHash('sha256').update(input).digest('hex');
+    const derivedBuf = Buffer.from(shaHex, 'hex');
+    const storedBuf = Buffer.from(trimmedHash.toLowerCase(), 'hex');
+    if (derivedBuf.length !== storedBuf.length) return false;
+    return crypto.timingSafeEqual(derivedBuf, storedBuf);
+  }
+
+  // 2. Node scrypt hex (128 chars)
+  if (trimmedHash.length === 128 && /^[0-9a-f]+$/i.test(trimmedHash)) {
+    if (!trimmedSalt) return false;
+    const derived = crypto.scryptSync(password, trimmedSalt, 64);
+    const storedBuf = Buffer.from(trimmedHash, 'hex');
+    if (derived.length !== storedBuf.length) return false;
+    return crypto.timingSafeEqual(derived, storedBuf);
+  }
+
+  // 3. Plain-text fallback when admin entered password manually in Google Sheets Users tab
+  const passBuf = Buffer.from(password, 'utf8');
+  const storedBuf = Buffer.from(trimmedHash, 'utf8');
+  if (passBuf.length !== storedBuf.length) return false;
+  return crypto.timingSafeEqual(passBuf, storedBuf);
 }
 
 function createInitialDatabase(): FullDatabase {
@@ -229,48 +260,405 @@ function createInitialDatabase(): FullDatabase {
   };
 }
 
+function extractCleanVercelUrl(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  let trimmed = raw.trim();
+  if (!trimmed) return '';
+  const envMatch = trimmed.match(/VITE_VERCEL_APP_URL=([^\s]+)/i);
+  if (envMatch && envMatch[1]) {
+    trimmed = envMatch[1].trim();
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'https:' && !isPrivateHost(parsed.hostname)) {
+      return parsed.origin;
+    }
+  } catch {
+    return '';
+  }
+  return '';
+}
+
+function mergeParsedDatabase(parsed: Partial<FullDatabase>): FullDatabase {
+  const defaults = createInitialDatabase();
+  const rawSheet = { ...defaults.sheetIntegration, ...(parsed.sheetIntegration || {}) };
+  const cleanedVercel = extractCleanVercelUrl(rawSheet.vercelAppUrl) || defaults.sheetIntegration.vercelAppUrl;
+  const cleanedGas = (rawSheet.gasWebAppUrl || defaults.sheetIntegration.gasWebAppUrl || '').trim();
+  return {
+    ...defaults,
+    ...parsed,
+    schoolProfile: { ...defaults.schoolProfile, ...(parsed.schoolProfile || {}) },
+    sheetIntegration: {
+      ...rawSheet,
+      gasWebAppUrl: cleanedGas,
+      vercelAppUrl: cleanedVercel,
+    },
+    users: Array.isArray(parsed.users) ? parsed.users : [],
+    students: Array.isArray(parsed.students) ? parsed.students : [],
+    teachers: Array.isArray(parsed.teachers) ? parsed.teachers : [],
+    subjects: Array.isArray(parsed.subjects) ? parsed.subjects : [],
+    classes: Array.isArray(parsed.classes) ? parsed.classes : defaults.classes,
+    teacherSubjects: Array.isArray(parsed.teacherSubjects) ? parsed.teacherSubjects : [],
+    homeroomTeachers: Array.isArray(parsed.homeroomTeachers) ? parsed.homeroomTeachers : [],
+    journals: Array.isArray(parsed.journals) ? parsed.journals : [],
+    kktpSettings: Array.isArray(parsed.kktpSettings) ? parsed.kktpSettings : [],
+    grades: Array.isArray(parsed.grades) ? parsed.grades : [],
+    attendance: Array.isArray(parsed.attendance) ? parsed.attendance : [],
+  };
+}
+
+function tryReadDbFile(filePath: string): FullDatabase | null {
+  if (!fs.existsSync(filePath)) return null;
+  try {
+    const raw = fs.readFileSync(filePath, 'utf8');
+    if (!raw.trim()) return null;
+    const parsed = JSON.parse(raw) as Partial<FullDatabase>;
+    if (!parsed || typeof parsed !== 'object') return null;
+    return mergeParsedDatabase(parsed);
+  } catch {
+    return null;
+  }
+}
+
+function writeDbAtomic(targetDb: FullDatabase): void {
+  if (!fs.existsSync(DATA_DIR)) {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+  }
+  const serialized = JSON.stringify(targetDb, null, 2);
+  fs.writeFileSync(DB_TMP_FILE, serialized, 'utf8');
+  if (fs.existsSync(DB_FILE)) {
+    try {
+      fs.copyFileSync(DB_FILE, DB_BAK_FILE);
+    } catch {
+      // Ignore backup copy errors, proceed with atomic rename
+    }
+  }
+  fs.renameSync(DB_TMP_FILE, DB_FILE);
+}
+
 function loadDatabase(): FullDatabase {
   if (!fs.existsSync(DATA_DIR)) {
     fs.mkdirSync(DATA_DIR, { recursive: true });
   }
-  if (!fs.existsSync(DB_FILE)) {
-    const initial = createInitialDatabase();
-    fs.writeFileSync(DB_FILE, JSON.stringify(initial, null, 2), 'utf8');
-    return initial;
+  const primary = tryReadDbFile(DB_FILE);
+  if (primary) {
+    return primary;
   }
+  const backup = tryReadDbFile(DB_BAK_FILE);
+  if (backup) {
+    writeDbAtomic(backup);
+    return backup;
+  }
+  const initial = createInitialDatabase();
+  writeDbAtomic(initial);
+  return initial;
+}
+
+function isPrivateHost(host: string): boolean {
+  const h = host.toLowerCase();
+  return (
+    h === 'localhost' ||
+    h === '127.0.0.1' ||
+    h === '::1' ||
+    h.startsWith('10.') ||
+    h.startsWith('192.168.') ||
+    h.startsWith('169.254.') ||
+    /^172\.(1[6-9]|2\d|3[0-1])\./.test(h)
+  );
+}
+
+function validateGasUrl(rawUrl: string): URL | null {
   try {
-    const raw = fs.readFileSync(DB_FILE, 'utf8');
-    const parsed = JSON.parse(raw) as Partial<FullDatabase>;
-    const defaults = createInitialDatabase();
-    return {
-      ...defaults,
-      ...parsed,
-      schoolProfile: { ...defaults.schoolProfile, ...(parsed.schoolProfile || {}) },
-      sheetIntegration: { ...defaults.sheetIntegration, ...(parsed.sheetIntegration || {}) },
-      users: Array.isArray(parsed.users) ? parsed.users : [],
-      students: Array.isArray(parsed.students) ? parsed.students : [],
-      teachers: Array.isArray(parsed.teachers) ? parsed.teachers : [],
-      subjects: Array.isArray(parsed.subjects) ? parsed.subjects : [],
-      classes: Array.isArray(parsed.classes) ? parsed.classes : defaults.classes,
-      teacherSubjects: Array.isArray(parsed.teacherSubjects) ? parsed.teacherSubjects : [],
-      homeroomTeachers: Array.isArray(parsed.homeroomTeachers) ? parsed.homeroomTeachers : [],
-      journals: Array.isArray(parsed.journals) ? parsed.journals : [],
-      kktpSettings: Array.isArray(parsed.kktpSettings) ? parsed.kktpSettings : [],
-      grades: Array.isArray(parsed.grades) ? parsed.grades : [],
-      attendance: Array.isArray(parsed.attendance) ? parsed.attendance : [],
-    };
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'https:') return null;
+    if (isPrivateHost(parsed.hostname)) return null;
+    const allowedHosts = ['script.google.com', 'script.googleusercontent.com'];
+    if (!allowedHosts.includes(parsed.hostname.toLowerCase())) return null;
+    if (!parsed.pathname.endsWith('/exec') && !parsed.pathname.endsWith('/dev')) return null;
+    return parsed;
   } catch {
-    const initial = createInitialDatabase();
-    fs.writeFileSync(DB_FILE, JSON.stringify(initial, null, 2), 'utf8');
-    return initial;
+    return null;
   }
 }
 
-function saveDatabase(db: FullDatabase): void {
-  if (!fs.existsSync(DATA_DIR)) {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
+function validateVercelUrl(rawUrl: string): string {
+  if (!rawUrl) return '';
+  let candidate = rawUrl.trim();
+  const envMatch = candidate.match(/VITE_VERCEL_APP_URL=([^\s]+)/i);
+  if (envMatch && envMatch[1]) {
+    candidate = envMatch[1].trim();
   }
-  fs.writeFileSync(DB_FILE, JSON.stringify(db, null, 2), 'utf8');
+  const parsed = new URL(candidate);
+  if (parsed.protocol !== 'https:' || isPrivateHost(parsed.hostname)) {
+    throw new Error('URL Aplikasi Vercel harus menggunakan protokol https:// yang valid.');
+  }
+  return parsed.origin;
+}
+
+function buildSheetSyncPayload(targetDb: FullDatabase) {
+  return {
+    ...sanitizeAppDatabase(targetDb),
+    users: targetDb.users,
+  };
+}
+
+function normalizeUserRole(rawRole: unknown): UserRole {
+  const r = typeof rawRole === 'string' ? rawRole.trim().toLowerCase() : '';
+  return r.includes('admin') ? 'admin' : 'guru';
+}
+
+function mergeRemoteUsersIntoLocal(remoteUsers: unknown): boolean {
+  if (!Array.isArray(remoteUsers) || remoteUsers.length === 0) return false;
+  let changed = false;
+  const indexByKey = new Map<string, number>();
+  db.users.forEach((u, idx) => {
+    indexByKey.set(`${u.username.toLowerCase()}::${u.role}`, idx);
+  });
+
+  for (const raw of remoteUsers) {
+    if (!raw || typeof raw !== 'object') continue;
+    const r = raw as Partial<StoredUser> & { role?: unknown };
+    const username = cleanStr(r.username, 60).toLowerCase();
+    const role = normalizeUserRole(r.role);
+    const fullName = cleanStr(r.fullName, 120);
+    const salt = typeof r.salt === 'string' ? r.salt.trim() : '';
+    const passwordHash = typeof r.passwordHash === 'string' ? r.passwordHash.trim() : '';
+    if (!username || !passwordHash) continue;
+
+    const key = `${username}::${role}`;
+    const existingIdx = indexByKey.get(key);
+    if (existingIdx === undefined) {
+      indexByKey.set(key, db.users.length);
+      db.users.push({
+        id: cleanStr(r.id, 40) || makeId('usr'),
+        username,
+        fullName: fullName || username,
+        role,
+        salt,
+        passwordHash,
+        createdAt: cleanStr(r.createdAt, 50) || new Date().toISOString(),
+      });
+      changed = true;
+    } else {
+      const existing = db.users[existingIdx];
+      const nextFullName = fullName || existing.fullName;
+      if (
+        existing.passwordHash !== passwordHash ||
+        existing.salt !== salt ||
+        existing.fullName !== nextFullName
+      ) {
+        db.users[existingIdx] = {
+          ...existing,
+          fullName: nextFullName,
+          salt,
+          passwordHash,
+        };
+        changed = true;
+      }
+    }
+  }
+  return changed;
+}
+
+async function verifyLoginViaGas(
+  username: string,
+  password: string,
+  role: UserRole,
+  timeoutMs = 20000
+): Promise<{
+  ok?: boolean;
+  error?: string;
+  spreadsheetName?: string;
+  user?: { id?: string; username?: string; fullName?: string; role?: unknown };
+  database?: Partial<FullDatabase>;
+} | null> {
+  const parsedGas = validateGasUrl(db.sheetIntegration?.gasWebAppUrl);
+  if (!parsedGas) return null;
+  try {
+    const response = await fetch(parsedGas.toString(), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        action: 'verifyLogin',
+        token: db.sheetIntegration.securityToken || '',
+        username,
+        password,
+        role,
+      }),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!response.ok) return null;
+    const json = (await response.json()) as {
+      ok?: boolean;
+      error?: string;
+      spreadsheetName?: string;
+      user?: { id?: string; username?: string; fullName?: string; role?: unknown };
+      database?: Partial<FullDatabase>;
+    };
+    return json;
+  } catch {
+    return null;
+  }
+}
+
+async function pullRemoteDataFromSheet(timeoutMs = 20000): Promise<{
+  ok?: boolean;
+  spreadsheetName?: string;
+  database?: Partial<FullDatabase>;
+} | null> {
+  const parsedGas = validateGasUrl(db.sheetIntegration.gasWebAppUrl);
+  if (!parsedGas) return null;
+  try {
+    const pullUrl = new URL(parsedGas.toString());
+    pullUrl.searchParams.set('action', 'getAllData');
+    if (db.sheetIntegration.securityToken) {
+      pullUrl.searchParams.set('token', db.sheetIntegration.securityToken);
+    }
+    const resp = await fetch(pullUrl.toString(), {
+      method: 'GET',
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!resp.ok) return null;
+    const json = (await resp.json()) as {
+      ok?: boolean;
+      spreadsheetName?: string;
+      database?: Partial<FullDatabase>;
+    };
+    return json;
+  } catch {
+    return null;
+  }
+}
+
+async function pushDatabaseToSheetNow(options?: { timeoutMs?: number }): Promise<boolean> {
+  const parsedGas = validateGasUrl(db.sheetIntegration?.gasWebAppUrl);
+  if (!parsedGas) return false;
+
+  const runPush = async (): Promise<boolean> => {
+    try {
+      const response = await fetch(parsedGas.toString(), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'syncAll',
+          token: db.sheetIntegration.securityToken || '',
+          database: buildSheetSyncPayload(db),
+        }),
+        signal: AbortSignal.timeout(options?.timeoutMs ?? 20000),
+      });
+      if (!response.ok) return false;
+      const json = (await response.json()) as { ok?: boolean; spreadsheetName?: string };
+      if (!json?.ok) return false;
+
+      const sheetTitle =
+        json.spreadsheetName ||
+        (db.sheetIntegration.lastStatusMessage.match(/^Terhubung ke Spreadsheet \((.+)\)$/)?.[1]) ||
+        'SiApgus';
+      db.sheetIntegration.isConnected = true;
+      db.sheetIntegration.lastSyncAt = new Date().toISOString();
+      db.sheetIntegration.lastStatusMessage = `Terhubung ke Spreadsheet (${sheetTitle})`;
+      writeDbAtomic(db);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  if (activeSheetSyncPromise) {
+    await activeSheetSyncPromise.catch(() => false);
+  }
+  activeSheetSyncPromise = runPush().finally(() => {
+    activeSheetSyncPromise = null;
+  });
+  return activeSheetSyncPromise;
+}
+
+async function connectAndSyncWithSheet(options?: { hydrateAllIfFresh?: boolean }): Promise<void> {
+  const configuredGas = db.sheetIntegration.gasWebAppUrl || process.env.VITE_GAS_API_URL || '';
+  const parsedGas = validateGasUrl(configuredGas);
+  if (!parsedGas) return;
+
+  db.sheetIntegration.gasWebAppUrl = parsedGas.toString();
+  if (!db.sheetIntegration.vercelAppUrl && process.env.VITE_VERCEL_APP_URL) {
+    const cleanEnvVercel = extractCleanVercelUrl(process.env.VITE_VERCEL_APP_URL);
+    if (cleanEnvVercel) {
+      db.sheetIntegration.vercelAppUrl = cleanEnvVercel;
+    }
+  }
+
+  try {
+    const pingUrl = new URL(parsedGas.toString());
+    pingUrl.searchParams.set('action', 'ping');
+    if (db.sheetIntegration.securityToken) {
+      pingUrl.searchParams.set('token', db.sheetIntegration.securityToken);
+    }
+    const pingResp = await fetch(pingUrl.toString(), {
+      method: 'GET',
+      signal: AbortSignal.timeout(20000),
+    });
+    if (!pingResp.ok) return;
+    const pingJson = (await pingResp.json()) as { ok?: boolean; spreadsheetName?: string };
+    if (!pingJson?.ok) return;
+
+    const sheetTitle = pingJson.spreadsheetName || 'SiApgus';
+    db.sheetIntegration.isConnected = true;
+    db.sheetIntegration.lastStatusMessage = `Terhubung ke Spreadsheet (${sheetTitle})`;
+
+    const remote = await pullRemoteDataFromSheet(20000);
+    if (remote?.ok && remote.database) {
+      if (options?.hydrateAllIfFresh) {
+        const merged = mergeParsedDatabase({
+          ...remote.database,
+          users: db.users,
+          sheetIntegration: {
+            ...db.sheetIntegration,
+            isConnected: true,
+            lastSyncAt: new Date().toISOString(),
+            lastStatusMessage: `Terhubung ke Spreadsheet (${remote.spreadsheetName || sheetTitle})`,
+          },
+        });
+        db = merged;
+        if (db.schoolProfile.logoUrl && db.schoolProfile.logoUrl !== DEFAULT_LOGO) {
+          syncFaviconFiles(db.schoolProfile.logoUrl);
+        }
+      }
+      mergeRemoteUsersIntoLocal(remote.database.users);
+    }
+
+    writeDbAtomic(db);
+    await pushDatabaseToSheetNow({ timeoutMs: 20000 });
+  } catch {
+    // Keep existing local state if Google Apps Script cannot be reached temporarily
+  }
+}
+
+function ensureStartupSheetSync(hydrateAllIfFresh = false): Promise<void> {
+  if (!startupConnectPromise) {
+    startupConnectPromise = connectAndSyncWithSheet({ hydrateAllIfFresh }).finally(() => {
+      startupConnectPromise = null;
+    });
+  }
+  return startupConnectPromise;
+}
+
+function scheduleBackgroundSheetSync(immediate = false): void {
+  if (!db.sheetIntegration?.gasWebAppUrl) return;
+  const parsedGas = validateGasUrl(db.sheetIntegration.gasWebAppUrl);
+  if (!parsedGas) return;
+
+  if (backgroundSyncTimer) {
+    clearTimeout(backgroundSyncTimer);
+  }
+  backgroundSyncTimer = setTimeout(() => {
+    void pushDatabaseToSheetNow({ timeoutMs: 20000 });
+  }, immediate ? 50 : 800);
+}
+
+function saveDatabase(targetDb: FullDatabase, options?: { skipSheetSync?: boolean }): void {
+  writeDbAtomic(targetDb);
+  if (!options?.skipSheetSync) {
+    scheduleBackgroundSheetSync(false);
+  }
 }
 
 function resolveLogoBinary(logoUrl: string): { buffer: Buffer; contentType: string } | null {
@@ -412,8 +800,14 @@ async function startServer() {
   });
 
   // Public school branding for Login screen
-  app.get('/api/public/school', (_req, res) => {
+  app.get('/api/public/school', async (_req, res) => {
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    if (db.users.length === 0 && db.sheetIntegration.gasWebAppUrl) {
+      await Promise.race([
+        ensureStartupSheetSync(false),
+        new Promise<void>((resolve) => setTimeout(resolve, 2500)),
+      ]);
+    }
     res.json({
       schoolProfile: db.schoolProfile,
       registeredCount: db.users.length,
@@ -421,7 +815,7 @@ async function startServer() {
   });
 
   // Register new user (Daftar Baru)
-  app.post('/api/auth/register', (req, res) => {
+  app.post('/api/auth/register', async (req, res) => {
     const username = cleanStr(req.body?.username, 60).toLowerCase();
     const fullName = cleanStr(req.body?.fullName, 120);
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
@@ -477,14 +871,42 @@ async function startServer() {
       }
     }
 
-    saveDatabase(db);
+    saveDatabase(db, { skipSheetSync: true });
+    const synced = await pushDatabaseToSheetNow({ timeoutMs: 15000 });
+    if (!synced) {
+      scheduleBackgroundSheetSync(true);
+    }
+
     res.status(201).json({
-      message: 'Pendaftaran berhasil. Silakan login menggunakan username dan password Anda.',
+      syncedToSheet: synced,
+      message: synced
+        ? 'Pendaftaran berhasil & akun otomatis tersimpan ke Google Spreadsheet. Silakan login.'
+        : 'Pendaftaran berhasil. Silakan login menggunakan username dan password Anda.',
     });
   });
 
-  // Login
-  app.post('/api/auth/login', (req, res) => {
+  function findMatchingLocalUser(
+    targetUsername: string,
+    targetPassword: string,
+    preferredRole: UserRole
+  ): StoredUser | undefined {
+    const exactRoleMatch = db.users.find(
+      (u) =>
+        u.username.toLowerCase() === targetUsername &&
+        u.role === preferredRole &&
+        verifyPassword(targetPassword, u.salt, u.passwordHash)
+    );
+    if (exactRoleMatch) return exactRoleMatch;
+
+    return db.users.find(
+      (u) =>
+        u.username.toLowerCase() === targetUsername &&
+        verifyPassword(targetPassword, u.salt, u.passwordHash)
+    );
+  }
+
+  // Login (Masuk / Ganti Akun) — automatically verifies accounts stored in Google Spreadsheets
+  app.post('/api/auth/login', async (req, res) => {
     const username = cleanStr(req.body?.username, 60).toLowerCase();
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
     const role = req.body?.role === 'admin' ? 'admin' : req.body?.role === 'guru' ? 'guru' : null;
@@ -494,8 +916,79 @@ async function startServer() {
       return;
     }
 
-    const user = db.users.find((u) => u.username === username && u.role === role);
-    if (!user || !verifyPassword(password, user.salt, user.passwordHash)) {
+    let user = findMatchingLocalUser(username, password, role);
+    let remoteHasUsersField = false;
+
+    if (!user && db.sheetIntegration.gasWebAppUrl) {
+      const remote = await pullRemoteDataFromSheet(20000);
+      if (remote?.ok && remote.database) {
+        remoteHasUsersField = Array.isArray(remote.database.users);
+        const merged = mergeRemoteUsersIntoLocal(remote.database.users);
+        const sheetTitle = remote.spreadsheetName || 'SiApgus';
+        db.sheetIntegration.isConnected = true;
+        db.sheetIntegration.lastStatusMessage = `Terhubung ke Spreadsheet (${sheetTitle})`;
+        if (merged) {
+          writeDbAtomic(db);
+          user = findMatchingLocalUser(username, password, role);
+        }
+      }
+
+      // Direct verification via Apps Script endpoint (supports older/custom Sheets password formats)
+      if (!user) {
+        const gasAuth = await verifyLoginViaGas(username, password, role, 20000);
+        if (gasAuth?.ok && gasAuth.user) {
+          remoteHasUsersField = true;
+          const verifiedRole = normalizeUserRole(gasAuth.user.role || role);
+          const verifiedUsername = cleanStr(gasAuth.user.username, 60).toLowerCase() || username;
+          const verifiedFullName = cleanStr(gasAuth.user.fullName, 120) || verifiedUsername;
+
+          if (gasAuth.database && Array.isArray(gasAuth.database.users)) {
+            mergeRemoteUsersIntoLocal(gasAuth.database.users);
+          }
+
+          const { salt, hash } = hashPassword(password);
+          const existingIdx = db.users.findIndex(
+            (u) => u.username.toLowerCase() === verifiedUsername && u.role === verifiedRole
+          );
+          if (existingIdx >= 0) {
+            db.users[existingIdx] = {
+              ...db.users[existingIdx],
+              fullName: verifiedFullName,
+              salt,
+              passwordHash: hash,
+            };
+            user = db.users[existingIdx];
+          } else {
+            const syncedUser: StoredUser = {
+              id: cleanStr(gasAuth.user.id, 40) || makeId('usr'),
+              username: verifiedUsername,
+              fullName: verifiedFullName,
+              role: verifiedRole,
+              salt,
+              passwordHash: hash,
+              createdAt: new Date().toISOString(),
+            };
+            db.users.push(syncedUser);
+            user = syncedUser;
+          }
+
+          if (gasAuth.spreadsheetName) {
+            db.sheetIntegration.isConnected = true;
+            db.sheetIntegration.lastStatusMessage = `Terhubung ke Spreadsheet (${gasAuth.spreadsheetName})`;
+          }
+          writeDbAtomic(db);
+        }
+      }
+    }
+
+    if (!user) {
+      if (db.sheetIntegration.gasWebAppUrl && !remoteHasUsersField && db.users.length === 0) {
+        res.status(401).json({
+          error:
+            'Akun di Spreadsheet belum terbaca karena skrip Google Apps Script (Code.gs) belum diperbarui/deploy ulang. Silakan daftar atau perbarui Code.gs dari menu Setting Profil.',
+        });
+        return;
+      }
       res.status(401).json({ error: 'Username, password, atau role tidak sesuai.' });
       return;
     }
@@ -512,6 +1005,14 @@ async function startServer() {
     };
     sessions.set(token, session);
 
+    if (db.sheetIntegration.gasWebAppUrl) {
+      if (!db.sheetIntegration.isConnected) {
+        await ensureStartupSheetSync(false);
+      } else {
+        scheduleBackgroundSheetSync(true);
+      }
+    }
+
     res.json({
       session: {
         token: session.token,
@@ -524,16 +1025,20 @@ async function startServer() {
     });
   });
 
-  // Logout
+  // Logout (Ganti Akun)
   app.post('/api/auth/logout', requireAuth, (req: AuthedRequest, res) => {
     if (req.session) {
       sessions.delete(req.session.token);
     }
+    scheduleBackgroundSheetSync(true);
     res.json({ ok: true });
   });
 
   // Fetch full synced state
-  app.get('/api/data', requireAuth, (_req, res) => {
+  app.get('/api/data', requireAuth, async (_req, res) => {
+    if (!db.sheetIntegration.isConnected && db.sheetIntegration.gasWebAppUrl) {
+      await ensureStartupSheetSync(false);
+    }
     res.json(sanitizeAppDatabase(db));
   });
 
@@ -914,43 +1419,6 @@ async function startServer() {
     res.json(sanitizeAppDatabase(db));
   });
 
-  // SSRF-safe validation for Google Apps Script Web App URL & Vercel App URL
-  const isPrivateHost = (host: string): boolean => {
-    const h = host.toLowerCase();
-    return (
-      h === 'localhost' ||
-      h === '127.0.0.1' ||
-      h === '::1' ||
-      h.startsWith('10.') ||
-      h.startsWith('192.168.') ||
-      h.startsWith('169.254.') ||
-      /^172\.(1[6-9]|2\d|3[0-1])\./.test(h)
-    );
-  };
-
-  const validateGasUrl = (rawUrl: string): URL | null => {
-    try {
-      const parsed = new URL(rawUrl);
-      if (parsed.protocol !== 'https:') return null;
-      if (isPrivateHost(parsed.hostname)) return null;
-      const allowedHosts = ['script.google.com', 'script.googleusercontent.com'];
-      if (!allowedHosts.includes(parsed.hostname.toLowerCase())) return null;
-      if (!parsed.pathname.endsWith('/exec') && !parsed.pathname.endsWith('/dev')) return null;
-      return parsed;
-    } catch {
-      return null;
-    }
-  };
-
-  const validateVercelUrl = (rawUrl: string): string => {
-    if (!rawUrl) return '';
-    const parsed = new URL(rawUrl);
-    if (parsed.protocol !== 'https:' || isPrivateHost(parsed.hostname)) {
-      throw new Error('URL Aplikasi Vercel harus menggunakan protokol https:// yang valid.');
-    }
-    return parsed.origin;
-  };
-
   // Patenkan URL & Tes Koneksi Vercel <-> Google Spreadsheet
   app.post('/api/admin/sheet-integration', requireAuth, requireRole('admin'), async (req, res) => {
     const rawGasUrl = cleanStr(req.body?.gasWebAppUrl, 500);
@@ -1003,7 +1471,7 @@ async function startServer() {
 
       const response = await fetch(pingUrl.toString(), {
         method: 'GET',
-        signal: AbortSignal.timeout(8000),
+        signal: AbortSignal.timeout(20000),
       });
       const text = await response.text();
       let json: { ok?: boolean; spreadsheetName?: string; error?: string } | null = null;
@@ -1014,13 +1482,15 @@ async function startServer() {
       }
 
       if (response.ok && json?.ok) {
+        const sheetTitle = json.spreadsheetName || 'SiApgus';
         db.sheetIntegration.isConnected = true;
         db.sheetIntegration.lastSyncAt = new Date().toISOString();
-        db.sheetIntegration.lastStatusMessage = `Terhubung ke Spreadsheet (${json.spreadsheetName || 'Google Sheets'})`;
-        saveDatabase(db);
+        db.sheetIntegration.lastStatusMessage = `Terhubung ke Spreadsheet (${sheetTitle})`;
+        saveDatabase(db, { skipSheetSync: true });
+        await pushDatabaseToSheetNow({ timeoutMs: 20000 });
         res.json({
           ok: true,
-          message: `Koneksi berhasil! URL telah dipatenkan dan terhubung ke "${json.spreadsheetName || 'Google Sheets'}".`,
+          message: `Koneksi berhasil! URL telah dipatenkan, terhubung ke "${sheetTitle}", dan seluruh data & akun tersinkron otomatis.`,
           database: sanitizeAppDatabase(db),
         });
         return;
@@ -1029,7 +1499,7 @@ async function startServer() {
       db.sheetIntegration.isConnected = false;
       db.sheetIntegration.lastStatusMessage =
         json?.error || 'URL tersimpan, namun endpoint Code.gs belum merespons JSON (pastikan akses Web App diset "Siapa saja").';
-      saveDatabase(db);
+      saveDatabase(db, { skipSheetSync: true });
       res.status(200).json({
         ok: false,
         message: db.sheetIntegration.lastStatusMessage,
@@ -1039,7 +1509,7 @@ async function startServer() {
       db.sheetIntegration.isConnected = false;
       db.sheetIntegration.lastStatusMessage =
         'URL tersimpan, namun koneksi ke Google Apps Script gagal dijangkau saat tes ping.';
-      saveDatabase(db);
+      saveDatabase(db, { skipSheetSync: true });
       res.status(200).json({
         ok: false,
         message: db.sheetIntegration.lastStatusMessage,
@@ -1055,34 +1525,16 @@ async function startServer() {
       return;
     }
 
-    try {
-      const response = await fetch(parsedGas.toString(), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          action: 'syncAll',
-          token: db.sheetIntegration.securityToken || '',
-          database: sanitizeAppDatabase(db),
-        }),
-        signal: AbortSignal.timeout(10000),
-      });
-      const json = (await response.json()) as { ok?: boolean; error?: string };
-      if (!response.ok || !json?.ok) {
-        res.status(400).json({ error: json?.error || 'Gagal menyinkronkan data ke Google Sheets.' });
-        return;
-      }
-      db.sheetIntegration.isConnected = true;
-      db.sheetIntegration.lastSyncAt = new Date().toISOString();
-      db.sheetIntegration.lastStatusMessage = 'Tersinkron ke Google Spreadsheet';
-      saveDatabase(db);
-      res.json({
-        ok: true,
-        message: 'Seluruh data berhasil disinkronkan ke Google Spreadsheet.',
-        database: sanitizeAppDatabase(db),
-      });
-    } catch {
+    const synced = await pushDatabaseToSheetNow({ timeoutMs: 20000 });
+    if (!synced) {
       res.status(502).json({ error: 'Gagal menghubungi Web App Code.gs saat sinkronisasi.' });
+      return;
     }
+    res.json({
+      ok: true,
+      message: 'Seluruh data & daftar akun berhasil disinkronkan ke Google Spreadsheet.',
+      database: sanitizeAppDatabase(db),
+    });
   });
 
   // --- GURU ROUTES ---
@@ -1287,10 +1739,16 @@ async function startServer() {
     res.json({ codeGs, gasIndexHtml, updatedAt: new Date().toISOString() });
   });
 
+  const httpServer = http.createServer(app);
+
   // Vite middleware in dev, dist static files in prod
   if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        ws: { server: httpServer },
+        hmr: process.env.DISABLE_HMR === 'true' ? false : { server: httpServer },
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);
@@ -1303,9 +1761,12 @@ async function startServer() {
   }
 
   const port = Number(process.env.PORT) || 3000;
-  app.listen(port, '0.0.0.0', () => {
+  httpServer.listen(port, '0.0.0.0', () => {
     console.log(`SiApgus server running on http://0.0.0.0:${port}`);
   });
+
+  // Auto-connect and sync with Google Spreadsheet immediately whenever app starts
+  void ensureStartupSheetSync(!dbExistedAtBoot);
 }
 
 startServer();

@@ -16,6 +16,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { AdminModule, type AdminTab } from './components/AdminModule';
 import { GuruModule, type GuruTab } from './components/GuruModule';
 import { LoginView } from './components/LoginView';
+import { OfflineIndicator } from './components/PWAInstallSection';
 import type { AppDatabase, SchoolProfile, UserSession } from './types';
 
 const FALLBACK_SCHOOL_PROFILE: SchoolProfile = {
@@ -166,12 +167,15 @@ export default function App() {
 
   if (!session || !database) {
     return (
-      <LoginView
-        schoolProfile={publicSchool}
-        registeredCount={registeredCount}
-        onRegistered={fetchPublicSchool}
-        onLoginSuccess={handleLoginSuccess}
-      />
+      <>
+        <LoginView
+          schoolProfile={publicSchool}
+          registeredCount={registeredCount}
+          onRegistered={fetchPublicSchool}
+          onLoginSuccess={handleLoginSuccess}
+        />
+        <OfflineIndicator />
+      </>
     );
   }
 
@@ -359,6 +363,7 @@ export default function App() {
           )}
         </main>
       </div>
+      <OfflineIndicator />
     </div>
   );
 }

@@ -132,7 +132,12 @@ function doGet(e) {
     if (!verifyApiToken_(params.token)) {
       return jsonOut_({ ok: false, error: 'Token keamanan tidak valid.' });
     }
-    return jsonOut_({ ok: true, database: getAllData() });
+    const ss = getSpreadsheet_();
+    return jsonOut_({
+      ok: true,
+      spreadsheetName: ss.getName(),
+      database: getAllData()
+    });
   }
 
   const sp = getPublicSchool();
@@ -175,11 +180,32 @@ function doPost(e) {
       return jsonOut_({ ok: true });
     }
     if (action === 'syncAll' && body.database) {
+      const ss = getSpreadsheet_();
       syncAllFromClient_(body.database);
-      return jsonOut_({ ok: true, syncedAt: new Date().toISOString() });
+      return jsonOut_({
+        ok: true,
+        spreadsheetName: ss.getName(),
+        syncedAt: new Date().toISOString()
+      });
     }
     if (action === 'getAllData') {
-      return jsonOut_({ ok: true, database: getAllData() });
+      const ss = getSpreadsheet_();
+      return jsonOut_({
+        ok: true,
+        spreadsheetName: ss.getName(),
+        database: getAllData()
+      });
+    }
+    if (action === 'verifyLogin') {
+      const result = loginUser(body);
+      const ss = getSpreadsheet_();
+      return jsonOut_({
+        ok: true,
+        spreadsheetName: ss.getName(),
+        session: result.session,
+        user: result.user,
+        database: result.database
+      });
     }
     return jsonOut_({ ok: false, error: 'Aksi tidak dikenali.' });
   } catch (err) {
@@ -202,6 +228,34 @@ function syncAllFromClient_(data) {
       sheet.getRange(2, 1, rows.length, rows[0].length).setValues(rows);
     }
   };
+
+  if (Array.isArray(data.users)) {
+    const existingUsers = sheetToObjects_('Users', [
+      'id', 'username', 'fullName', 'role', 'salt', 'passwordHash', 'createdAt'
+    ]);
+    const userMap = {};
+    existingUsers.forEach(function (u) {
+      const key = String(u.username || '').toLowerCase() + '::' + String(u.role || 'guru');
+      if (u.username) userMap[key] = u;
+    });
+    data.users.forEach(function (u) {
+      const key = String(u.username || '').toLowerCase() + '::' + String(u.role || 'guru');
+      if (u.username) userMap[key] = u;
+    });
+    const mergedUsers = Object.keys(userMap).map(function (k) {
+      const u = userMap[k];
+      return [
+        u.id || ('usr_' + Utilities.getUuid().slice(0, 8)),
+        String(u.username || '').toLowerCase(),
+        String(u.fullName || ''),
+        u.role === 'admin' ? 'admin' : 'guru',
+        String(u.salt || ''),
+        String(u.passwordHash || ''),
+        String(u.createdAt || new Date().toISOString())
+      ];
+    });
+    replaceSheet('Users', mergedUsers);
+  }
 
   if (Array.isArray(data.students)) {
     replaceSheet('Siswa', data.students.map(function (s) {
@@ -377,30 +431,81 @@ function registerUser(payload) {
   return { ok: true, message: 'Pendaftaran berhasil. Silakan login menggunakan username dan password Anda.' };
 }
 
+function normalizeRole_(rawRole) {
+  var r = String(rawRole || '').trim().toLowerCase();
+  return r.indexOf('admin') !== -1 ? 'admin' : 'guru';
+}
+
+function verifySheetPassword_(password, salt, storedHash) {
+  var passStr = String(password || '');
+  var saltStr = String(salt || '').trim();
+  var hashStr = String(storedHash || '').trim();
+  if (!hashStr) return false;
+
+  if (saltStr) {
+    var checkWithSalt = hashPassword_(passStr, saltStr);
+    if (checkWithSalt.hash.toLowerCase() === hashStr.toLowerCase()) return true;
+  }
+
+  // SHA-256 without salt if salt column is empty
+  if (!saltStr && /^[0-9a-f]{64}$/i.test(hashStr)) {
+    var rawDigest = Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, passStr);
+    var rawHex = rawDigest.map(function (b) {
+      var v = (b < 0 ? b + 256 : b).toString(16);
+      return v.length === 1 ? '0' + v : v;
+    }).join('');
+    if (rawHex.toLowerCase() === hashStr.toLowerCase()) return true;
+  }
+
+  // Plain-text fallback if admin entered password directly in Spreadsheet Users sheet
+  if (!/^[0-9a-f]{64}$/i.test(hashStr) && !/^[0-9a-f]{128}$/i.test(hashStr)) {
+    return hashStr === passStr;
+  }
+
+  return false;
+}
+
 function loginUser(payload) {
   setupDatabase();
   const username = String(payload.username || '').trim().toLowerCase();
-  const role = payload.role === 'admin' ? 'admin' : 'guru';
+  const requestedRole = payload.role ? normalizeRole_(payload.role) : '';
   const password = String(payload.password || '');
 
   const users = sheetToObjects_('Users', ['id', 'username', 'fullName', 'role', 'salt', 'passwordHash', 'createdAt']);
-  const found = users.find(function (u) {
-    return String(u.username).toLowerCase() === username && u.role === role;
+  const candidates = users.filter(function (u) {
+    return String(u.username || '').trim().toLowerCase() === username;
   });
+
+  var found = null;
+  if (requestedRole) {
+    found = candidates.find(function (u) {
+      return normalizeRole_(u.role) === requestedRole && verifySheetPassword_(password, u.salt, u.passwordHash);
+    });
+  }
+  if (!found) {
+    found = candidates.find(function (u) {
+      return verifySheetPassword_(password, u.salt, u.passwordHash);
+    });
+  }
   if (!found) {
     throw new Error('Username, password, atau peran tidak sesuai.');
   }
 
-  const check = hashPassword_(password, String(found.salt));
-  if (check.hash !== String(found.passwordHash)) {
-    throw new Error('Username, password, atau peran tidak sesuai.');
-  }
-
+  const normalizedRole = normalizeRole_(found.role);
   return {
+    user: {
+      id: String(found.id || ('usr_' + Utilities.getUuid().slice(0, 8))),
+      username: String(found.username).trim().toLowerCase(),
+      fullName: String(found.fullName || found.username).trim(),
+      role: normalizedRole,
+      salt: String(found.salt || ''),
+      passwordHash: String(found.passwordHash || ''),
+      createdAt: String(found.createdAt || new Date().toISOString())
+    },
     session: {
-      username: String(found.username),
-      fullName: String(found.fullName),
-      role: String(found.role),
+      username: String(found.username).trim().toLowerCase(),
+      fullName: String(found.fullName || found.username).trim(),
+      role: normalizedRole,
       loginAt: new Date().toISOString()
     },
     database: getAllData()
@@ -456,7 +561,24 @@ function getAllData() {
     return g;
   });
 
+  const users = sheetToObjects_('Users', [
+    'id', 'username', 'fullName', 'role', 'salt', 'passwordHash', 'createdAt'
+  ]).filter(function (u) {
+    return String(u.username || '').trim() !== '';
+  }).map(function (u) {
+    return {
+      id: String(u.id || ''),
+      username: String(u.username || '').trim().toLowerCase(),
+      fullName: String(u.fullName || u.username || '').trim(),
+      role: normalizeRole_(u.role),
+      salt: String(u.salt || '').trim(),
+      passwordHash: String(u.passwordHash || '').trim(),
+      createdAt: String(u.createdAt || '')
+    };
+  });
+
   return {
+    users: users,
     schoolProfile: getPublicSchool(),
     students: students,
     teachers: teachers,

@@ -10,7 +10,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { FormEvent, useEffect, useMemo, useState } from 'react';
+import { FormEvent, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   AppDatabase,
   AttendanceStatus,
@@ -25,6 +25,7 @@ import {
   exportRaporStudentToXlsx,
 } from '../utils/exportHelpers';
 import { DashboardOverview } from './DashboardOverview';
+import { ToastNotification, type ToastNotice } from './ToastNotification';
 
 export type GuruTab =
   | 'dashboard'
@@ -47,7 +48,14 @@ export function GuruModule({
   database,
   onDatabaseUpdate,
 }: GuruModuleProps) {
-  const [notice, setNotice] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [notice, setNotice] = useState<ToastNotice | null>(null);
+  const noticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (noticeTimerRef.current) clearTimeout(noticeTimerRef.current);
+    };
+  }, []);
 
   const authHeaders = {
     'Content-Type': 'application/json',
@@ -55,10 +63,15 @@ export function GuruModule({
   };
 
   const notify = (type: 'success' | 'error', text: string) => {
-    setNotice({ type, text });
-    setTimeout(() => {
-      setNotice((curr) => (curr?.text === text ? null : curr));
-    }, 4000);
+    if (noticeTimerRef.current) {
+      clearTimeout(noticeTimerRef.current);
+    }
+    const id = Date.now() + Math.random();
+    const durationMs = 3000;
+    setNotice({ id, type, text, durationMs });
+    noticeTimerRef.current = setTimeout(() => {
+      setNotice((curr) => (curr?.id === id ? null : curr));
+    }, durationMs);
   };
 
   // Determine whether logged-in teacher is assigned as Wali Kelas in Admin
@@ -157,6 +170,8 @@ export function GuruModule({
     if (res.ok) {
       onDatabaseUpdate(await res.json());
       notify('success', 'Entri jurnal dihapus.');
+    } else {
+      notify('error', 'Gagal menghapus entri jurnal.');
     }
   };
 
@@ -319,6 +334,8 @@ export function GuruModule({
     if (res.ok) {
       onDatabaseUpdate(await res.json());
       notify('success', `Nilai ${field.toUpperCase()} untuk ${namaSiswa} tersimpan.`);
+    } else {
+      notify('error', `Gagal menyimpan nilai ${field.toUpperCase()} untuk ${namaSiswa}.`);
     }
   };
 
@@ -368,6 +385,8 @@ export function GuruModule({
     if (res.ok) {
       onDatabaseUpdate(await res.json());
       notify('success', 'Nilai Sisipan dan Capaian Kompetensi berhasil dihitung ulang.');
+    } else {
+      notify('error', 'Gagal menyimpan Nilai Sisipan.');
     }
   };
 
@@ -411,6 +430,8 @@ export function GuruModule({
     if (res.ok) {
       onDatabaseUpdate(await res.json());
       notify('success', 'Nilai Akhir dan Capaian Kompetensi berhasil dihitung ulang.');
+    } else {
+      notify('error', 'Gagal menyimpan Nilai Akhir.');
     }
   };
 
@@ -576,20 +597,7 @@ export function GuruModule({
 
   return (
     <div className="space-y-6">
-      {notice && (
-        <div
-          className={`px-4 py-3 rounded-xl border text-sm flex items-center justify-between ${
-            notice.type === 'success'
-              ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
-              : 'bg-rose-50 border-rose-200 text-rose-800'
-          }`}
-        >
-          <span>{notice.text}</span>
-          <button type="button" onClick={() => setNotice(null)} className="p-1 hover:opacity-70">
-            <X className="w-4 h-4" />
-          </button>
-        </div>
-      )}
+      <ToastNotification notice={notice} onClose={() => setNotice(null)} />
 
       {activeTab === 'dashboard' && (
         <DashboardOverview session={session} database={database} />

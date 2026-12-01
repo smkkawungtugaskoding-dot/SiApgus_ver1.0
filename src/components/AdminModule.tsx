@@ -30,6 +30,8 @@ import {
   parseTeachersXlsx,
 } from '../utils/exportHelpers';
 import { DashboardOverview } from './DashboardOverview';
+import { PWAInstallSection } from './PWAInstallSection';
+import { ToastNotification, type ToastNotice } from './ToastNotification';
 
 export type AdminTab =
   | 'dashboard'
@@ -52,12 +54,19 @@ export function AdminModule({
   database,
   onDatabaseUpdate,
 }: AdminModuleProps) {
-  const [notice, setNotice] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [notice, setNotice] = useState<ToastNotice | null>(null);
+  const noticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [confirmModal, setConfirmModal] = useState<{
     title: string;
     message: string;
     onConfirm: () => Promise<void>;
   } | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (noticeTimerRef.current) clearTimeout(noticeTimerRef.current);
+    };
+  }, []);
 
   const authHeaders = {
     'Content-Type': 'application/json',
@@ -65,10 +74,15 @@ export function AdminModule({
   };
 
   const notify = (type: 'success' | 'error', text: string) => {
-    setNotice({ type, text });
-    setTimeout(() => {
-      setNotice((curr) => (curr?.text === text ? null : curr));
-    }, 4000);
+    if (noticeTimerRef.current) {
+      clearTimeout(noticeTimerRef.current);
+    }
+    const id = Date.now() + Math.random();
+    const durationMs = 3000;
+    setNotice({ id, type, text, durationMs });
+    noticeTimerRef.current = setTimeout(() => {
+      setNotice((curr) => (curr?.id === id ? null : curr));
+    }, durationMs);
   };
 
   // --- MENU SISWA STATE ---
@@ -141,6 +155,8 @@ export function AdminModule({
         if (res.ok) {
           onDatabaseUpdate(await res.json());
           notify('success', 'Data siswa dihapus.');
+        } else {
+          notify('error', 'Gagal menghapus data siswa.');
         }
       },
     });
@@ -158,6 +174,8 @@ export function AdminModule({
         if (res.ok) {
           onDatabaseUpdate(await res.json());
           notify('success', 'Seluruh data siswa telah dihapus.');
+        } else {
+          notify('error', 'Gagal menghapus seluruh data siswa.');
         }
       },
     });
@@ -255,6 +273,8 @@ export function AdminModule({
         if (res.ok) {
           onDatabaseUpdate(await res.json());
           notify('success', 'Data guru dihapus.');
+        } else {
+          notify('error', 'Gagal menghapus data guru.');
         }
       },
     });
@@ -272,6 +292,8 @@ export function AdminModule({
         if (res.ok) {
           onDatabaseUpdate(await res.json());
           notify('success', 'Seluruh data guru telah dihapus.');
+        } else {
+          notify('error', 'Gagal menghapus seluruh data guru.');
         }
       },
     });
@@ -348,6 +370,8 @@ export function AdminModule({
     if (res.ok) {
       onDatabaseUpdate(await res.json());
       notify('success', 'Mata pelajaran dihapus.');
+    } else {
+      notify('error', 'Gagal menghapus mata pelajaran.');
     }
   };
 
@@ -363,6 +387,8 @@ export function AdminModule({
         if (res.ok) {
           onDatabaseUpdate(await res.json());
           notify('success', 'Seluruh data mata pelajaran telah dihapus.');
+        } else {
+          notify('error', 'Gagal menghapus seluruh mata pelajaran.');
         }
       },
     });
@@ -391,6 +417,8 @@ export function AdminModule({
     if (res.ok) {
       onDatabaseUpdate(await res.json());
       notify('success', 'Data kelas dihapus.');
+    } else {
+      notify('error', 'Gagal menghapus data kelas.');
     }
   };
 
@@ -406,6 +434,8 @@ export function AdminModule({
         if (res.ok) {
           onDatabaseUpdate(await res.json());
           notify('success', 'Seluruh data kelas dan rombel telah dihapus.');
+        } else {
+          notify('error', 'Gagal menghapus seluruh data kelas.');
         }
       },
     });
@@ -460,6 +490,8 @@ export function AdminModule({
     if (res.ok) {
       onDatabaseUpdate(await res.json());
       notify('success', 'Penugasan guru mapel dihapus.');
+    } else {
+      notify('error', 'Gagal menghapus penugasan guru mapel.');
     }
   };
 
@@ -475,6 +507,8 @@ export function AdminModule({
         if (res.ok) {
           onDatabaseUpdate(await res.json());
           notify('success', 'Seluruh data penugasan guru mata pelajaran telah dihapus.');
+        } else {
+          notify('error', 'Gagal menghapus seluruh penugasan guru mapel.');
         }
       },
     });
@@ -558,6 +592,8 @@ export function AdminModule({
     if (res.ok) {
       onDatabaseUpdate(await res.json());
       notify('success', 'Data wali kelas dihapus.');
+    } else {
+      notify('error', 'Gagal menghapus data wali kelas.');
     }
   };
 
@@ -581,6 +617,36 @@ export function AdminModule({
     database.sheetIntegration?.vercelAppUrl || import.meta.env.VITE_VERCEL_APP_URL || ''
   );
   const [integrationBusy, setIntegrationBusy] = useState<boolean>(false);
+
+  useEffect(() => {
+    if (database.sheetIntegration?.gasWebAppUrl) {
+      setGasUrlInput(database.sheetIntegration.gasWebAppUrl);
+    }
+    if (database.sheetIntegration?.vercelAppUrl) {
+      setVercelUrlInput(database.sheetIntegration.vercelAppUrl);
+    }
+  }, [database.sheetIntegration?.gasWebAppUrl, database.sheetIntegration?.vercelAppUrl]);
+
+  useEffect(() => {
+    if (activeTab !== 'setting_profil') return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const res = await fetch('/api/data', {
+          headers: { Authorization: `Bearer ${session.token}` },
+          cache: 'no-store',
+        });
+        if (!cancelled && res.ok) {
+          onDatabaseUpdate(await res.json());
+        }
+      } catch {
+        // Ignore transient network errors
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [activeTab]);
 
   const handleDetectActiveUrl = () => {
     setVercelUrlInput(window.location.origin);
@@ -753,20 +819,7 @@ export function AdminModule({
 
   return (
     <div className="space-y-6">
-      {notice && (
-        <div
-          className={`px-4 py-3 rounded-xl border text-sm flex items-center justify-between ${
-            notice.type === 'success'
-              ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
-              : 'bg-rose-50 border-rose-200 text-rose-800'
-          }`}
-        >
-          <span>{notice.text}</span>
-          <button type="button" onClick={() => setNotice(null)} className="p-1 hover:opacity-70">
-            <X className="w-4 h-4" />
-          </button>
-        </div>
-      )}
+      <ToastNotification notice={notice} onClose={() => setNotice(null)} />
 
       {activeTab === 'dashboard' && (
         <DashboardOverview session={session} database={database} />
@@ -1876,6 +1929,9 @@ export function AdminModule({
             </form>
           </div>
 
+          {/* Instal Aplikasi PWA (HP & Laptop) */}
+          <PWAInstallSection onNotify={notify} />
+
           {/* Integrasi Otomatis Vercel <-> Google Spreadsheet */}
           <div className="bg-white rounded-2xl border border-slate-200/80 p-6 space-y-6">
             <div className="flex flex-col lg:flex-row lg:items-start justify-between gap-4">
@@ -1965,7 +2021,7 @@ export function AdminModule({
               </div>
 
               <p className="text-xs text-slate-600 leading-relaxed">
-                Jika sekolah menggunakan deployment Vercel, masukkan domain <span className="font-mono">https://...vercel.app</span> di atas lalu klik <strong>Patenkan URL & Tes Koneksi</strong> agar tersinkron ke Google Sheet dan terbuka otomatis dari perangkat mana saja.
+                Koneksi &amp; sinkronisasi ke Google Spreadsheet (termasuk akun pengguna, siswa, guru, mapel, kelas, nilai, jurnal, dan profil) berjalan <strong>otomatis</strong> saat aplikasi dijalankan, saat buat/ganti akun, dan setiap kali data disimpan atau dihapus tanpa perlu klik sinkronisasi manual.
               </p>
 
               <div className="flex flex-wrap items-center gap-2.5 pt-1">
@@ -1985,7 +2041,7 @@ export function AdminModule({
                     className="px-4 py-2.5 rounded-xl border border-teal-200 bg-white hover:bg-teal-50 text-teal-800 text-xs font-medium flex items-center gap-1.5 whitespace-nowrap"
                   >
                     <RefreshCw className="w-3.5 h-3.5" />
-                    <span>Sinkronkan Data ke Sheet</span>
+                    <span>Sinkronkan Manual Sekarang</span>
                   </button>
                 )}
               </div>
